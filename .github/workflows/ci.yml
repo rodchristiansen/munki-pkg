@@ -18,6 +18,8 @@ concurrency:
 jobs:
   test:
     runs-on: macos-15
+    # A hung test must not hold a runner for the six-hour default.
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v5

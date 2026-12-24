@@ -62,13 +62,11 @@ func checkOutput(_ tool: String,
 
 /// Runs a command-line tool to completion, capturing stdout and stderr.
 ///
-/// stdout and stderr are drained concurrently on background queues while the
-/// process runs, so a child that writes more than the ~64 KB pipe buffer to
-/// either stream can't deadlock against us (the earlier readabilityHandler +
-/// busy-wait implementation risked exactly that, and spun a CPU core hot while
-/// polling). stdin, if any, is written on its own queue for the same reason.
-/// This is the same drain-and-join pattern used by `runGitProbe`, factored so
-/// both the sync (`runCLI`) and async (`runCliAsync`) entry points share it.
+/// stdout and stderr are drained at the same time, so a child that writes more
+/// than the ~64 KB pipe buffer to either stream can't deadlock against us.
+/// The helpers run on dedicated threads, never on a dispatch queue: this
+/// function blocks its caller, and if callers block pool threads while the
+/// readers wait for one of those same threads, nothing ever finishes.
 private func runCLICore(_ tool: String,
                         arguments: [String],
                         environment: [String: String],
@@ -95,24 +93,16 @@ private func runCLICore(_ tool: String,
         return CLIResults(exitCode: -1, failureDetail: "Failed to launch \(tool): \(error)")
     }
 
-    // Hold the captured Data in a Sendable box so the concurrent reader closures
-    // can each write their own field. Every field is written exactly once by a
-    // single closure, and the parent reads only after `group.wait()`, so there is
-    // no concurrent mutation.
+    // Hold stderr in a Sendable box for its reader thread. It is written once,
+    // and read only after `group.wait()`.
     final class DataBox: @unchecked Sendable {
-        var stdout = Data()
         var stderr = Data()
     }
     let box = DataBox()
     let group = DispatchGroup()
 
     group.enter()
-    DispatchQueue.global(qos: .utility).async {
-        box.stdout = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        group.leave()
-    }
-    group.enter()
-    DispatchQueue.global(qos: .utility).async {
+    Thread.detachNewThread {
         box.stderr = errorPipe.fileHandleForReading.readDataToEndOfFile()
         group.leave()
     }
@@ -120,8 +110,11 @@ private func runCLICore(_ tool: String,
     // Write stdin (if any) concurrently, then close so the child sees EOF.
     let inputHandle = inputPipe.fileHandleForWriting
     if !stdIn.isEmpty, let data = stdIn.data(using: .utf8) {
+        // A child that exits without reading its input must give us a write
+        // error, not a SIGPIPE that kills munkipkg.
+        _ = fcntl(inputHandle.fileDescriptor, F_SETNOSIGPIPE, 1)
         group.enter()
-        DispatchQueue.global(qos: .utility).async {
+        Thread.detachNewThread {
             try? inputHandle.write(contentsOf: data)
             try? inputHandle.close()
             group.leave()
@@ -130,12 +123,13 @@ private func runCLICore(_ tool: String,
         try? inputHandle.close()
     }
 
-    task.waitUntilExit()
+    let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
     group.wait()
+    task.waitUntilExit()
 
     return CLIResults(
         exitCode: Int(task.terminationStatus),
-        stdout: trimTrailingNewline(String(data: box.stdout, encoding: .utf8) ?? ""),
+        stdout: trimTrailingNewline(String(data: outputData, encoding: .utf8) ?? ""),
         stderr: trimTrailingNewline(String(data: box.stderr, encoding: .utf8) ?? "")
     )
 }
@@ -146,11 +140,11 @@ func runCliAsync(_ tool: String,
                  environment: [String: String] = [:],
                  stdIn: String = "") async -> CLIResults
 {
-    // Run the blocking core on a background queue and resume the continuation
-    // when it finishes — no busy-wait, so a long child (e.g. `notarytool --wait`)
+    // Run the blocking core on its own thread and resume the continuation when
+    // it finishes — no busy-wait, so a long child (e.g. `notarytool --wait`)
     // suspends the task instead of pinning a CPU core.
     await withCheckedContinuation { continuation in
-        DispatchQueue.global(qos: .utility).async {
+        Thread.detachNewThread {
             let result = runCLICore(tool, arguments: arguments, environment: environment, stdIn: stdIn)
             continuation.resume(returning: result)
         }
